@@ -19,13 +19,10 @@ Install the project and its Python dependencies with:
 python -m pip install -e .
 ```
 
-## End-to-end Google Colab
+# Data Processing
 
-Open [CS224W_FINAL_DELIVERABLE_COLAB.ipynb](./CS224W_FINAL_DELIVERABLE_COLAB.ipynb) in Google Colab for
-the end-to-end workflow. It runs with the bundled real-data demo splits without
-Drive or manual uploads, then trains the baseline, evaluates held-out demo events,
-and visualizes a reconstruction.
-[Launch the notebook in Colab](https://colab.research.google.com/github/NDC227/CS224W/blob/main/CS224W_FINAL_DELIVERABLE_COLAB.ipynb).
-The bundled demo is intentionally small; the full processed splits remain excluded
-from Git. The committed checkpoints in `trained_models/` run directly against the
-bundled test graphs. Use the full splits for final experiments.
+First, download the raw data from STEAD's GitHub page and place the files in the ./raw_data folder.
+Then run:
+
+python data_processing/data_processing.py
+python data_processing/convert_to_velocity.py --output-tag velocity

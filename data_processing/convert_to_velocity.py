@@ -13,7 +13,7 @@ from obspy.clients.fdsn import Client
 from obspy.clients.fdsn.header import FDSNException
 from tqdm import tqdm
 
-from data_processing.data_utils import (
+from data_utils import (
     align_waveforms_to_reference,
     apply_node_masking,
     geodetic_to_ecef,
@@ -565,7 +565,7 @@ def main():
         output_tag=args.output_tag,
         overwrite=args.overwrite,
     )
-    print(json.dumps(manifest, indent=2))
+    json.dumps(manifest, indent=2)
 
 
 if __name__ == "__main__":
