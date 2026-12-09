@@ -9,7 +9,13 @@ from data_processing.data_utils import apply_node_masking
 
 
 class VelocityConversionTests(unittest.TestCase):
+    """Verify coordinate orientation conversion and node masking behavior on graph data."""
+
     def test_channel_orientation_matrix_round_trips_enu_components(self):
+        """
+        Verify that projecting ENU vectors onto channel axes and solving back 
+        recovers the original coordinates.
+        """
         channels = [
             SimpleNamespace(azimuth=335.5, dip=0.0),
             SimpleNamespace(azimuth=65.5, dip=0.0),
@@ -24,12 +30,18 @@ class VelocityConversionTests(unittest.TestCase):
             ]
         )
 
+        # Project ENU components into sensor space and invert the linear transform 
+        # to check round-trip accuracy.
         sensor_axes = orientation @ enu
         reconstructed_enu = np.linalg.solve(orientation, sensor_axes)
 
         np.testing.assert_allclose(reconstructed_enu, enu, atol=1e-12)
 
     def test_apply_node_masking_preserves_supplied_target_mask(self):
+        """
+        Verify that node masking keeps a provided target mask, saves targets, 
+        and zeroes only masked nodes.
+        """
         data = Data(x=torch.arange(24, dtype=torch.float32).reshape(4, 2, 3))
         target_mask = torch.tensor([False, True, False, False])
         original_x = data.x.clone()
@@ -40,6 +52,8 @@ class VelocityConversionTests(unittest.TestCase):
             target_mask=target_mask,
         )
 
+        # Confirm the target mask is unchanged, masked features move to y, 
+        # and unmasked nodes stay intact.
         self.assertTrue(torch.equal(masked.target_mask, target_mask))
         self.assertTrue(torch.equal(masked.y, original_x[1]))
         self.assertTrue(torch.equal(masked.x[1], torch.zeros_like(masked.x[1])))
