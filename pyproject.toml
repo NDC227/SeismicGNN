@@ -20,4 +20,4 @@ dependencies = [
 
 [tool.setuptools.packages.find] 
 where = ["."] 
-include = ["models*", "data_processing*", "loss_functions*"]
+include = ["src*", "models*", "data_processing*", "loss_functions*"]
