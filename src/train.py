@@ -10,8 +10,16 @@ from tqdm import tqdm
 from src.utils import build_model, plot_loss_curves
 from loss_functions.reconstruction_loss import ReconstructionLoss
 
+
 def _get_target_indices(mask_channel):
-    """Return node indices marked as reconstruction targets (mask value 0)."""
+    """Find node indices corresponding to masked reconstruction targets.
+
+    Args:
+        mask_channel: Node mask tensor indicating observed versus target nodes.
+
+    Returns:
+        1D tensor of target node indices.
+    """
     mask_1d = mask_channel.squeeze(-1)
     target_idx = torch.where(mask_1d == 0.0)[0]
     if target_idx.numel() == 0:
@@ -20,10 +28,15 @@ def _get_target_indices(mask_channel):
 
 
 def _align_target_to_pred(target, pred, batch):
-    """Align a batch's stored waveform targets with target-only predictions.
+    """Align waveform target tensors to match the shape of model predictions.
 
-    Handles matching shapes, equivalent element counts, and full-node targets
-    that must be sliced using the batch's observed/target mask.
+    Args:
+        target: Reference waveform tensor from the batch.
+        pred: Predicted waveform tensor produced by the model.
+        batch: PyG data batch containing node features and mask metadata.
+
+    Returns:
+        Target tensor reshaped or sliced to align with ``pred``.
     """
     if target.shape == pred.shape:
         return target
@@ -39,7 +52,16 @@ def _align_target_to_pred(target, pred, batch):
 
 
 def _masked_finite_mse(pred, target, mask):
-    """Compute MSE over selected finite labels, or a differentiable zero if none."""
+    """Compute mean squared error over masked entries with finite target values.
+
+    Args:
+        pred: Predicted values tensor.
+        target: Target values tensor matching ``pred``.
+        mask: Boolean mask selecting valid supervision entries.
+
+    Returns:
+        Scalar MSE tensor over valid entries, or a differentiable zero tensor if none are valid.
+    """
     valid_mask = mask & torch.isfinite(target)
     if not valid_mask.any():
         return pred.sum() * 0.0
@@ -47,14 +69,20 @@ def _masked_finite_mse(pred, target, mask):
 
 
 def _compute_batch_loss(pred, batch, criterion, is_aux_model=False):
-    """Compute waveform reconstruction loss and optional phase/azimuth losses.
+    """Compute the training loss for a batch, including auxiliary supervision when enabled.
 
-    ``batch.y`` contains only masked waveform targets. Auxiliary predictions
-    are node-wise and are compared only where their labels are valid and
-    ``obs_mask`` selects supervision nodes.
+    Args:
+        pred: Model output tensor or dictionary of waveform and auxiliary predictions.
+        batch: PyG batch containing target waveforms and optional auxiliary labels.
+        criterion: Waveform reconstruction loss module.
+        is_aux_model: Whether ``pred`` contains auxiliary phase and back-azimuth predictions.
+
+    Returns:
+        Scalar training loss tensor for the batch.
     """
     true_waveforms = batch.y
 
+    # Combine waveform reconstruction loss with weighted auxiliary losses when aux heads are active.
     if is_aux_model:
         waveform_pred = pred["waveform"]
         aligned_waveforms = _align_target_to_pred(true_waveforms, waveform_pred, batch)
@@ -85,19 +113,27 @@ def _compute_batch_loss(pred, batch, criterion, is_aux_model=False):
             + (lambda_s * loss_s)
             + (lambda_baz * loss_baz)
         )
-
-    aligned_waveforms = _align_target_to_pred(true_waveforms, pred, batch)
-    assert pred.shape == aligned_waveforms.shape, (
-        f"Shape mismatch: pred {pred.shape} vs target {aligned_waveforms.shape}"
-    )
-    return criterion(pred, aligned_waveforms)
+    else: # Model has no auxiliary heads
+        aligned_waveforms = _align_target_to_pred(true_waveforms, pred, batch)
+        assert pred.shape == aligned_waveforms.shape, (
+            f"Shape mismatch: pred {pred.shape} vs target {aligned_waveforms.shape}"
+        )
+        return criterion(pred, aligned_waveforms)
 
 
 def train_epoch(model, loader, optimizer, criterion, device, is_aux_model=False):
-    """Train for one loader pass and return the graph-weighted mean objective.
+    """Run one training epoch over the dataset and return the graph-averaged loss.
 
-    Gradients are clipped to norm 1 before each optimizer update. Set
-    ``is_aux_model`` when the model returns waveform and auxiliary predictions.
+    Args:
+        model: Neural network model to train.
+        loader: DataLoader yielding batches of seismic graphs.
+        optimizer: Optimizer used to update model parameters.
+        criterion: Reconstruction loss module used to score predictions.
+        device: Target compute device for tensors and model execution.
+        is_aux_model: Whether the model outputs a dictionary with auxiliary predictions.
+
+    Returns:
+        Mean training loss per graph across the full training dataset.
     """
     model.train()
     total_loss = 0.0
@@ -123,17 +159,17 @@ def train_epoch(model, loader, optimizer, criterion, device, is_aux_model=False)
 
 
 def evaluate(model, loader, criterion, device, is_aux_model=False):
-    """Return dataset-mean time, spectral, and envelope losses without updates.
+    """Evaluate validation loss components without updating model weights.
 
     Args:
-        model: Reconstruction model in the shared encoder/decoder interface.
-        loader: PyG loader containing pre-masked graphs and reference targets.
-        criterion: Reconstruction loss providing ``calc_loss_components``.
-        device: Device on which to evaluate.
-        is_aux_model: Whether to extract waveform output from the model's dict.
+        model: Trained or checkpointed model to evaluate.
+        loader: DataLoader yielding validation graph batches.
+        criterion: Loss module providing ``calc_loss_components``.
+        device: Target compute device for evaluation.
+        is_aux_model: Whether to extract ``"waveform"`` from dictionary model outputs.
 
     Returns:
-        Tuple of mean time-domain, spectral, and envelope losses.
+        Tuple of dataset-averaged (time_loss, freq_loss, env_loss) floats.
     """
     model.eval()
     total_time_loss = 0
@@ -164,6 +200,7 @@ def evaluate(model, loader, criterion, device, is_aux_model=False):
 
     return total_time_loss / len(loader.dataset), total_freq_loss / len(loader.dataset), total_env_loss / len(loader.dataset)
 
+
 def parse_args():
     parser = argparse.ArgumentParser(description="Unified Seismic Wavefield Reconstruction Training")
     parser.add_argument("--model_type",
@@ -190,12 +227,16 @@ def parse_args():
     parser.add_argument("--checkpoint_path", type=str, default=None)
     return parser.parse_args()
 
+
 def main():
+    """
+    Run the end-to-end training, validation, checkpointing, and loss-plotting workflow.
+    """
     args = parse_args()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     print(f"Using device: {device} | Training Model: {args.model_type.upper()}")
     
-    # 1. Load Data
+    # Load datasets, infer graph tensor dimensions, and initialize the model, optimizer, and loss.
     train_data = torch.load(args.train_data_path, weights_only=False)
     val_data = torch.load(args.val_data_path, weights_only=False)
     
@@ -222,7 +263,6 @@ def main():
                                    n_fft=256,
                                    hop_length=64)
     
-    # 3. Training Loop
     history = {
         "train_loss": [],
         "val_time_loss": [],
@@ -230,7 +270,7 @@ def main():
         "val_env_loss": [],
     }
 
-    # 3. Training Loop
+    # Train and evaluate each epoch, saving the best checkpoint and plotting loss curves at the end.
     best_val_loss = float('inf')
     for epoch in range(1, args.epochs + 1):
         if epoch == args.epochs // 2:

@@ -13,87 +13,81 @@ from models.star_encoder import (
 )
 
 def normalize_data(data, eps=1e-8):
-    """
-    Normalize each station waveform and the graph coordinates in place.
-
-    Waveforms are standardized independently per station and channel over time;
-    positions are standardized per coordinate over nodes.
+    """Standardize waveform amplitudes per station and node coordinates across the graph in place.
 
     Args:
-        data: PyG graph with ``x`` shaped (nodes, time, channels) and ``pos``
-            shaped (nodes, coordinate dimensions).
-        eps: Positive denominator offset to avoid division by zero.
+        data: PyG graph object with ``x`` of shape (nodes, time, channels) 
+              and ``pos`` of shape (nodes, coordinate dimensions).
+        eps: Small positive constant added to standard deviations to prevent division by zero.
 
     Returns:
-        The same graph object with normalized ``x`` and ``pos`` tensors.
+        The modified graph object with normalized ``x`` and ``pos`` tensors.
     """
-    # 1. Normalize waveforms per station across time (mean=0, std=1)
-    mean_x = data.x.mean(dim=1, keepdim=True)  # Shape: (N, 1, C)
-    std_x = data.x.std(dim=1, keepdim=True)    # Shape: (N, 1, C)
+    # Standardize each station and channel independently across the time dimension.
+    mean_x = data.x.mean(dim=1, keepdim=True)
+    std_x = data.x.std(dim=1, keepdim=True)
     data.x = (data.x - mean_x) / (std_x + eps)
-    
-    # 2. Normalize spatial position coordinates to zero mean and unit variance
-    mean_pos = data.pos.mean(dim=0, keepdim=True)  # Shape: (1, 3)
-    std_pos = data.pos.std(dim=0, keepdim=True)    # Shape: (1, 3)
+
+    # Standardize each coordinate axis across all nodes in the graph.
+    mean_pos = data.pos.mean(dim=0, keepdim=True)
+    std_pos = data.pos.std(dim=0, keepdim=True)
     data.pos = (data.pos - mean_pos) / (std_pos + eps)
-    
+
     return data
 
 def apply_node_masking(data, mask_ratio=0.25):
-    """
-    Randomly selects target nodes to mask in a PyG Data / Batch object.
-    
+    """Randomly mask a subset of graph nodes as prediction targets 
+    and create a binary mask channel.
+
     Args:
-        data: PyG Data or Batch object with data.x shape (N, T, C) and data.pos (N, 3)
-        mask_ratio: Fraction of nodes to mask as targets (default: 0.25)
-        
+        data: PyG Data or Batch object containing waveform tensor ``x`` 
+              of shape (nodes, time, channels).
+        mask_ratio: Fraction of nodes to select as masked targets.
+
     Returns:
-        x_masked: Input waveform tensor with masked nodes zeroed out (N, T, C)
-        target_mask: Boolean tensor (N,) where True indicates a masked target station
-        mask_channel: Binary indicator feature channel (N, 1) appended to inputs
+        A tuple of (x_masked, target_mask, mask_channel) containing 
+        zeroed target waveforms, a boolean target mask, 
+        and an observed-node indicator channel.
     """
     num_nodes = data.x.size(0)
     num_masked = max(1, int(num_nodes * mask_ratio))
-    
-    # Randomly select node indices to mask
+
+    # Sample a random subset of nodes so target stations vary across iterations.
     perm = torch.randperm(num_nodes, device=data.x.device)
     masked_indices = perm[:num_masked]
-    
+
     target_mask = torch.zeros(num_nodes, dtype=torch.bool, device=data.x.device)
     target_mask[masked_indices] = True
-    
-    # Zero out waveform signals at masked target nodes
+
+    # Hide ground-truth waveforms on target nodes so the model must infer them from neighbors.
     x_masked = data.x.clone()
     x_masked[target_mask] = 0.0
-    
-    # Binary mask channel indicating observed (1.0) vs target (0.0)
-    mask_channel = (~target_mask).float().unsqueeze(-1)  # Shape: (N, 1)
-    
+
+    mask_channel = (~target_mask).float().unsqueeze(-1)
+
     return x_masked, target_mask, mask_channel
 
 def build_model(args, time_steps, in_channels, hidden_dim, pos_dim, device):
-    """Construct an encoder/decoder pair and wrap it as a ``SeismicGNN``.
+    """Instantiate the requested encoder-decoder architecture wrapped in 
+    ``SeismicGNN`` along with its checkpoint path.
 
     Args:
-        args: Namespace with ``model_type`` (``baseline``, ``star_only``,
-            ``gno_only``, or ``star_gno``) and ``use_aux``. The latter must
-            match the checkpoint architecture when loading saved weights.
-        time_steps: Number of waveform samples per station.
-        in_channels: Waveform components per sample.
-        hidden_dim: Shared node embedding width.
-        pos_dim: Number of coordinate features per station.
-        device: Torch device on which to place the model.
+        args: Configuration namespace specifying ``model_type`` and ``use_aux``.
+        time_steps: Number of time samples per station waveform.
+        in_channels: Number of input waveform channels.
+        hidden_dim: Hidden feature dimensionality used by the encoder and decoder.
+        pos_dim: Dimensionality of spatial node coordinates.
+        device: Target device for placing the constructed model.
 
     Returns:
-        A tuple of the initialized model, its default checkpoint path, and the
-        auxiliary-head flag.
-
-    Raises:
-        ValueError: If ``args.model_type`` is not supported.
+        A tuple of (model, save_path, is_aux_model) containing the initialized ``SeismicGNN``, 
+        default checkpoint path, and auxiliary-head flag.
     """
     is_aux_model = args.use_aux
     aux_extension = "aux_" if is_aux_model else ""
 
+    # Select encoder and decoder variants corresponding to the requested 
+    # ablation/model configuration.
     if args.model_type == "baseline":
         encoder = BaselineEncoder(in_channels=in_channels,
                                   time_steps=time_steps,
@@ -133,6 +127,18 @@ def build_model(args, time_steps, in_channels, hidden_dim, pos_dim, device):
     return model, save_path, is_aux_model
 
 def calc_env_correlation(pred, target, corr_window=101):
+    """Compute the mean Pearson correlation between smoothed amplitude envelopes 
+    of predicted and target waveforms.
+
+    Args:
+        pred: Predicted waveform tensor with time along the last dimension.
+        target: Ground-truth waveform tensor matching ``pred``.
+        corr_window: Smoothing window length used to extract amplitude envelopes.
+
+    Returns:
+        Mean envelope correlation across traces with non-trivial variance, 
+        or ``0.0`` if no trace varies.
+    """
     pred_corr_env = F.avg_pool1d(
         torch.abs(pred).unsqueeze(1),
         kernel_size=corr_window,
@@ -145,6 +151,8 @@ def calc_env_correlation(pred, target, corr_window=101):
         stride=1,
         padding=corr_window // 2,
     ).squeeze(1)
+
+    # Compute Pearson correlation over time from centered smoothed envelopes.
     pred_centered = pred_corr_env - pred_corr_env.mean(dim=-1, keepdim=True)
     true_centered = true_corr_env - true_corr_env.mean(dim=-1, keepdim=True)
     pred_var = pred_centered.square().sum(dim=-1)
@@ -153,8 +161,7 @@ def calc_env_correlation(pred, target, corr_window=101):
     denominator = torch.sqrt(pred_var * true_var).clamp_min(1e-8)
     correlation = (covariance / denominator).clamp(-1.0, 1.0)
 
-    # Correlation is undefined for two constant envelopes; they provide no
-    # correlation signal and should not add a penalty.
+    # Exclude flat/constant envelopes where correlation is undefined
     valid_traces = (pred_var > 1e-8) | (true_var > 1e-8)
     if valid_traces.any():
         envelope_correlation = (correlation[valid_traces]).mean()
@@ -163,11 +170,21 @@ def calc_env_correlation(pred, target, corr_window=101):
     return envelope_correlation
 
 def plot_loss_curves(history, output_path):
-    """Plots training loss and the three validation loss components side by side."""
+    """Save a two-panel figure comparing total training/validation loss 
+    and individual validation loss components over epochs.
+
+    Args:
+        history: Dictionary containing epoch-wise lists for 
+                 ``train_loss``, ``val_time_loss``, ``val_freq_loss``, and ``val_env_loss``.
+        output_path: Destination file path where the generated plot image is saved.
+
+    Returns:
+        None.
+    """
     epochs = range(1, len(history["train_loss"]) + 1)
     fig, axes = plt.subplots(1, 2, figsize=(13, 5), sharex=True)
 
-    # Panel 1: Train vs. Total Validation Loss
+    # Plot total training loss against summed validation components in the left panel.
     val_total = [
         t + f + e
         for t, f, e in zip(
@@ -184,7 +201,7 @@ def plot_loss_curves(history, output_path):
     axes[0].legend()
     axes[0].grid(True, linestyle=":", alpha=0.6)
 
-    # Panel 2: Validation Loss Components
+    # Plot each validation loss term separately in the right panel to diagnose component behavior.
     axes[1].plot(epochs, history["val_time_loss"], label="Val Time Loss", linewidth=1.8)
     axes[1].plot(epochs, history["val_freq_loss"], label="Val Freq Loss", linewidth=1.8)
     axes[1].plot(epochs, history["val_env_loss"], label="Val Env Loss", linewidth=1.8)
