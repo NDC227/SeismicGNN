@@ -7,8 +7,8 @@ from models.baseline_model import (
     BaselineDecoder
 )
 from models.seismic_gnn import SeismicGNN
-from models.gno import GNO_Decoder
-from models.star_encoder_only import (
+from models.gno_decoder import GNO_Decoder
+from models.star_encoder import (
     STAREncoder
 )
 
