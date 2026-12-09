@@ -46,14 +46,23 @@ CSV_COLUMNS = (
 
 
 class ResponseCoverageError(ValueError):
-    pass
+    """Represent a missing, ambiguous, or degenerate instrument response for a trace."""
 
 
 def _orientation_matrix(channels):
+    """Build and validate a 3x3 direction-cosine matrix from three sensor channels.
+
+    Args:
+        channels: Sequence of three ObsPy Channel objects with azimuth and dip angles.
+
+    Returns:
+        A (3, 3) float64 numpy array mapping ENZ components to physical sensor axes.
+    """
     rows = []
     for channel in channels:
         azimuth = np.deg2rad(channel.azimuth)
         dip = np.deg2rad(channel.dip)
+        # Convert azimuth and dip angles into ENZ direction cosines.
         rows.append(
             (
                 np.cos(dip) * np.sin(azimuth),
@@ -65,12 +74,26 @@ def _orientation_matrix(channels):
     matrix = np.asarray(rows, dtype=np.float64)
     if matrix.shape != (3, 3) or not np.isfinite(matrix).all():
         raise ResponseCoverageError("Station response has invalid channel orientations")
+    # Reject nearly collinear axes so solving for ENZ components remains numerically stable.
     if np.linalg.cond(matrix) > 1e4:
         raise ResponseCoverageError("Station response channel orientations are singular")
     return matrix
 
 
 def _active_channel_candidates(inventory, network_code, station_code, code, start, end):
+    """Find channels in an inventory with response metadata active across a time window.
+
+    Args:
+        inventory: ObsPy Inventory containing station and channel response metadata.
+        network_code: Target seismic network code.
+        station_code: Target seismic station code.
+        code: Exact channel code to match.
+        start: Window start time as a UTCDateTime.
+        end: Window end time as a UTCDateTime.
+
+    Returns:
+        A list of matching ObsPy Channel objects whose epoch covers [start, end].
+    """
     candidates = []
     for network in inventory:
         if network.code != network_code:
@@ -92,6 +115,18 @@ def _active_channel_candidates(inventory, network_code, station_code, code, star
 def _select_response_channels(
     inventory, network_code, station_code, receiver_type, start_time
 ):
+    """Select an unambiguous three-channel response set for a trace window.
+
+    Args:
+        inventory: ObsPy Inventory containing station response metadata.
+        network_code: Target seismic network code.
+        station_code: Target seismic station code.
+        receiver_type: Two-character instrument/band prefix (e.g., 'HH' or 'BH').
+        start_time: Trace start timestamp parseable by UTCDateTime.
+
+    Returns:
+        A tuple of (layout, channels) where layout is 'ENZ' or '12Z' and channels is a 3-list.
+    """
     start = UTCDateTime(start_time)
     end = start + WINDOW_SAMPLES / SAMPLE_RATE_HZ
     layouts = (
@@ -100,6 +135,7 @@ def _select_response_channels(
     )
     errors = []
 
+    # Try standard ENZ channels first before falling back to rotated 12Z horizontal channels.
     for layout, codes in layouts:
         by_code = {
             code: _active_channel_candidates(
@@ -115,6 +151,7 @@ def _select_response_channels(
             *(set(channel.location_code for channel in candidates)
               for candidates in by_code.values())
         )
+        # Prefer blank location code when shared across all three channels to resolve ties.
         if "" in common_locations:
             location = ""
         elif len(common_locations) == 1:
@@ -156,7 +193,19 @@ def convert_counts_to_velocity(
     receiver_type,
     trace_start_time,
 ):
-    """Convert STEAD E/N/Z counts to E/N/Z ground velocity in m/s."""
+    """Convert a 3-component STEAD count waveform into E/N/Z ground velocity in m/s.
+
+    Args:
+        raw_data: Array-like waveform of shape (WINDOW_SAMPLES, 3) in E/N/Z counts.
+        inventory: ObsPy Inventory covering the station and trace time window.
+        network_code: Seismic network code for the trace.
+        station_code: Seismic station code for the trace.
+        receiver_type: Two-character channel prefix for the trace.
+        trace_start_time: Trace start timestamp parseable by UTCDateTime.
+
+    Returns:
+        A float32 numpy array of shape (WINDOW_SAMPLES, 3) in E/N/Z velocity (m/s).
+    """
     data = np.asarray(raw_data, dtype=np.float64)
     if data.shape != (WINDOW_SAMPLES, 3):
         raise ValueError(
@@ -167,6 +216,7 @@ def convert_counts_to_velocity(
     _, channels = _select_response_channels(
         inventory, network_code, station_code, receiver_type, start
     )
+    # Project E/N/Z input samples onto the actual channel axes before response removal.
     orientation = _orientation_matrix(channels)
     sensor_data = orientation @ data.T
 
@@ -187,6 +237,7 @@ def convert_counts_to_velocity(
         )
 
     stream = Stream(traces)
+    # Remove instrument response to velocity while tapering and pre-filtering to stabilize deconvolution.
     stream.remove_response(
         inventory=inventory,
         output="VEL",
@@ -200,6 +251,7 @@ def convert_counts_to_velocity(
     stream.detrend("linear")
     stream.filter("bandpass", freqmin=0.5, freqmax=20.0)
 
+    # Invert the orientation mapping to return velocity back in standard E/N/Z order.
     sensor_velocity = np.stack([trace.data for trace in stream])
     enu_velocity = np.linalg.solve(orientation, sensor_velocity).T
     if not np.isfinite(enu_velocity).all():
@@ -211,6 +263,14 @@ def convert_counts_to_velocity(
 
 
 def _minimum_snr(value):
+    """Extract the lowest numeric SNR value present in a metadata field.
+
+    Args:
+        value: String or value containing one or more numeric SNR entries.
+
+    Returns:
+        The minimum parsed SNR value as a float.
+    """
     matches = re.findall(r"\d+.\d*", str(value))
     if not matches:
         raise ValueError(f"Could not parse SNR values: {value!r}")
@@ -218,6 +278,15 @@ def _minimum_snr(value):
 
 
 def _load_trace_rows(csv_path, source_ids):
+    """Load filtered local-earthquake CSV rows and index them by event and ECEF position.
+
+    Args:
+        csv_path: Path to the STEAD metadata CSV file.
+        source_ids: Set of event source IDs present in the saved graph splits.
+
+    Returns:
+        A tuple of (rows_df, position_lookup) mapping (source_id, ecef_tuple) to rows.
+    """
     rows = pd.read_csv(csv_path, usecols=CSV_COLUMNS, low_memory=False)
     rows = rows[
         (rows["trace_category"] == "earthquake_local")
@@ -261,6 +330,15 @@ def _load_trace_rows(csv_path, source_ids):
 
 
 def _rows_for_graph(graph, position_lookup):
+    """Match each node in an event graph to its corresponding trace metadata row.
+
+    Args:
+        graph: PyG Data graph containing node positions (graph.pos) and source_id.
+        position_lookup: Dictionary mapping (source_id, ecef_tuple) to CSV metadata rows.
+
+    Returns:
+        A list of metadata rows ordered to match the nodes of ``graph``.
+    """
     rows = []
     for position in graph.pos.detach().cpu().numpy():
         key = (str(graph.source_id), tuple(float(value) for value in position))
@@ -275,7 +353,19 @@ def _rows_for_graph(graph, position_lookup):
 
 
 def _inventory_cache_path(cache_dir, group_key, rows, provider_name):
+    """Compute a deterministic StationXML cache path for a station group and time span.
+
+    Args:
+        cache_dir: Directory where cached StationXML files are stored.
+        group_key: Tuple of (network_code, station_code, receiver_type).
+        rows: DataFrame of trace rows belonging to the station group.
+        provider_name: Name of the FDSN data provider.
+
+    Returns:
+        Path to the hashed StationXML cache file.
+    """
     starts = pd.to_datetime(rows["trace_start_time"], format="mixed")
+    # Include a 60-second buffer at the end so full trace windows fall within the cached span.
     key = "|".join(
         (
             *map(str, group_key),
@@ -289,6 +379,16 @@ def _inventory_cache_path(cache_dir, group_key, rows, provider_name):
 
 
 def _inventory_covers_rows(inventory, group_key, rows):
+    """Check whether a response inventory has valid channels for every trace row.
+
+    Args:
+        inventory: ObsPy Inventory to validate against trace timestamps.
+        group_key: Tuple of (network_code, station_code, receiver_type).
+        rows: DataFrame of trace rows requiring response coverage.
+
+    Returns:
+        True if all rows resolve to a complete channel set, otherwise False.
+    """
     network_code, station_code, receiver_type = map(str, group_key)
     for _, row in rows.iterrows():
         try:
@@ -305,6 +405,16 @@ def _inventory_covers_rows(inventory, group_key, rows):
 
 
 def _get_inventory(group_key, rows, cache_dir):
+    """Fetch or load a verified StationXML response inventory across configured providers.
+
+    Args:
+        group_key: Tuple of (network_code, station_code, receiver_type).
+        rows: DataFrame of trace rows for the station group.
+        cache_dir: Directory used for caching StationXML responses.
+
+    Returns:
+        A tuple of (inventory, provider_name) for the first provider covering all traces.
+    """
     network_code, station_code, receiver_type = map(str, group_key)
     cache_dir.mkdir(parents=True, exist_ok=True)
     starts = pd.to_datetime(rows["trace_start_time"], format="mixed")
@@ -312,6 +422,7 @@ def _get_inventory(group_key, rows, cache_dir):
     query_end = UTCDateTime(starts.max().to_pydatetime()) + 61
     errors = []
 
+    # Try providers in order, reusing cached StationXML files when available.
     for provider, provider_name in PROVIDERS:
         cache_path = _inventory_cache_path(
             cache_dir, group_key, rows, provider_name
@@ -348,6 +459,15 @@ def _get_inventory(group_key, rows, cache_dir):
 
 
 def _align_event_waves(waves, rows):
+    """Align an event's converted station waveforms to their shared source origin time.
+
+    Args:
+        waves: Sequence of velocity arrays for stations belonging to a single event.
+        rows: Sequence of metadata rows corresponding to each waveform in ``waves``.
+
+    Returns:
+        Numpy array of aligned waveforms shaped (num_stations, WINDOW_SAMPLES, channels).
+    """
     offsets_seconds = []
     origin_times = []
     for row in rows:
@@ -366,6 +486,14 @@ def _align_event_waves(waves, rows):
 
 
 def _output_paths(output_tag):
+    """Build all expected output file paths for a given conversion output tag.
+
+    Args:
+        output_tag: Identifier suffix used in output graph and manifest filenames.
+
+    Returns:
+        A list of Path objects for raw split graphs, processed split graphs, and manifest.
+    """
     paths = []
     for split in SPLITS:
         raw_path = Path(f"data/{split}_seismic_graphs_{output_tag}.pt")
@@ -384,6 +512,18 @@ def convert_saved_splits(
     output_tag="velocity",
     overwrite=False,
 ):
+    """Convert saved train/val/test seismic graphs from raw counts to velocity and write outputs.
+
+    Args:
+        csv_path: Path to the STEAD metadata CSV file.
+        hdf5_path: Path to the HDF5 file storing raw waveform datasets.
+        cache_dir: Directory used to cache fetched StationXML inventories.
+        output_tag: Suffix tag for output graph files and the conversion manifest.
+        overwrite: Whether to replace existing output files with the same ``output_tag``.
+
+    Returns:
+        A dictionary containing the written conversion manifest metadata.
+    """
     if not re.fullmatch(r"[A-Za-z0-9_-]+", output_tag):
         raise ValueError("output_tag may contain only letters, numbers, '_' and '-'")
 
@@ -395,6 +535,7 @@ def convert_saved_splits(
             + ", ".join(existing)
         )
 
+    # Collect all event IDs across splits first so metadata loading only filters relevant events.
     source_ids = set()
     graph_counts = {}
     for split in SPLITS:
@@ -408,6 +549,7 @@ def convert_saved_splits(
         del split_graphs
     rows, position_lookup = _load_trace_rows(csv_path, source_ids)
 
+    # Pre-fetch response inventories per unique station/receiver group before converting traces.
     response_inventories = {}
     response_providers = {}
     grouped_rows = rows.groupby(
@@ -425,6 +567,7 @@ def convert_saved_splits(
     temp_outputs = []
     staged_paths = []
     try:
+        # Convert waveforms per split, re-align to origin time, and re-apply normalization and masking.
         with h5py.File(hdf5_path, "r") as hdf5_file:
             for split in SPLITS:
                 raw_graphs = torch.load(
@@ -536,6 +679,7 @@ def convert_saved_splits(
             manifest_file.write("\n")
         staged_paths.append((manifest_temp, manifest_path))
 
+        # Atomically promote temporary files only after all outputs have been written.
         for temp_path, output_path in staged_paths:
             temp_path.replace(output_path)
             temp_outputs.remove(temp_path)
@@ -548,6 +692,14 @@ def convert_saved_splits(
 
 
 def main():
+    """Parse CLI arguments and run velocity conversion on the saved event splits.
+
+    Args:
+        None.
+
+    Returns:
+        None.
+    """
     parser = argparse.ArgumentParser(
         description="Convert the checked-in event splits from STEAD counts to velocity."
     )

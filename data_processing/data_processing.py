@@ -8,7 +8,11 @@ from pathlib import Path
 
 from data_utils import *
 
+
 def main():
+    """
+    Build or update raw and processed seismic graph datasets from STEAD metadata and HDF5 traces.
+    """
     file_name = "raw_data/chunk2.hdf5"
     csv_file = "raw_data/chunk2.csv"
     split_names = ("train", "val", "test")
@@ -20,6 +24,7 @@ def main():
     present_split_paths = [path.exists() for path in split_paths.values()]
     if any(present_split_paths) and not all(present_split_paths):
         raise FileNotFoundError("Cannot preserve splits: one or more saved split files are missing")
+    # Load existing split assignments and station ordering so regenerated graphs preserve them.
     if all(present_split_paths):
         existing_split_ids = {}
         seen_ids = set()
@@ -36,7 +41,7 @@ def main():
             existing_split_ids[split] = split_ids
             del graphs
 
-    # Load index metadata
+    # Read raw metadata and filter to local earthquakes with sufficient SNR and station counts
     df = pd.read_csv(csv_file)
 
     df_eq = df[df["trace_category"] == "earthquake_local"]
@@ -46,14 +51,14 @@ def main():
     df_eq = df_eq[df_eq["snr_db"].apply(lambda s: min(map(float, re.findall(r"\d+.\d*", s)))) >= 10.0]
     print(len(df_eq))
 
-    # deduplicate based on trace_name
+    # Deduplicate station/event records and filter to events with at least five stations
     df_eq = df_eq.drop_duplicates(subset=["receiver_latitude", "receiver_longitude", "source_id"])
 
     event_counts = df_eq.groupby("source_id").size()
     valid_events = event_counts[event_counts >= 5].index
     filtered_df_eq = df_eq[df_eq["source_id"].isin(valid_events)]
 
-    # Convert trace_start_times into dates using strptime
+    # Filter out events whose station start times span more than 60 seconds
     filtered_df_eq["trace_start_time"] = pd.to_datetime(filtered_df_eq["trace_start_time"], format='mixed')
     filtered_df_eq["source_origin_time"] = pd.to_datetime(
         filtered_df_eq["source_origin_time"], format="mixed"
@@ -85,12 +90,11 @@ def main():
             elevation_m=row["receiver_elevation_m"]
         )
 
-    # Keep the canonical saved event set when rebuilding the graphs.
+    # Convert station coordinates to 3D ECEF and load processed HDF5 waveforms
     filtered_df_eq = filtered_df_eq[
         filtered_df_eq["source_id"].astype(str).isin(eligible_event_ids)
     ].copy()
 
-    # Assign 3D coordinate vector [x, y, z] to a new column
     filtered_df_eq["station_coords_ecef"] = filtered_df_eq.apply(process_row_coords, axis=1)
 
     dtf2 = h5py.File(file_name, 'r')
@@ -101,15 +105,13 @@ def main():
         processed_waves.append(processed_wave)
     filtered_df_eq["processed_waves"] = processed_waves
 
-    # =============================
-    # Group by source_id and aggregate lists of relevant columns
-    # =============================
-
+    # Align waveforms and arrival times to each event's catalog origin time
     grouped_filtered_df_eq = filtered_df_eq.groupby("source_id").agg(list)
 
     def offsets_from_origin(row):
         origin_times = row["source_origin_time"]
         origin_time = origin_times[0]
+        # Every trace in an event must share a single non-null catalog origin time.
         if pd.isna(origin_time) or any(value != origin_time for value in origin_times):
             raise ValueError(f"Event {row.name} has missing or inconsistent origin times")
         return [start_time - origin_time for start_time in row["trace_start_time"]]
@@ -118,17 +120,13 @@ def main():
         offsets_from_origin, axis=1
     )
 
-    # Align each trace so sample zero is the catalog event origin.
-
     grouped_filtered_df_eq["aligned_waves"] = grouped_filtered_df_eq.apply(align_processed_waves, axis=1)
 
-    # Align p/s arrival times
     grouped_filtered_df_eq = grouped_filtered_df_eq.apply(align_arrival_times, axis=1)
 
-    # Compute edge topologies and feature tensors
+    # Build station graphs and edge attributes, then drop isolated events
     edges_and_attrs = grouped_filtered_df_eq.apply(build_event_edges, axis=1)
 
-    # Store results in separate DataFrame columns
     grouped_filtered_df_eq["edge_index"] = [item[0] for item in edges_and_attrs]
     grouped_filtered_df_eq["edge_attr"] = [item[1] for item in edges_and_attrs]
 
@@ -136,11 +134,7 @@ def main():
     grouped_filtered_df_eq = grouped_filtered_df_eq[has_edges]
     grouped_filtered_df_eq["edge_index"]
 
-    # =============================
-    # Save the PyG dataset into train, val, and test splits based on unique event IDs
-    # =============================
-
-    # Convert all valid events into a list of PyG Data objects
+    # Create 70/15/15 event-level splits and save raw PyG graph datasets
     pyg_dataset = [row_to_pyg_data(row, aux_targets=True) for _, row in grouped_filtered_df_eq.iterrows()]
     num_events = len(pyg_dataset)
 
@@ -165,7 +159,6 @@ def main():
         val_event_ids = set(unique_events[train_cutoff:val_cutoff])
         test_event_ids = set(unique_events[val_cutoff:])
 
-    # 4. Filter the PyG Data objects into their respective splits
     train_dataset = [d for d in pyg_dataset if d.source_id in train_event_ids]
     val_dataset = [d for d in pyg_dataset if d.source_id in val_event_ids]
     test_dataset = [d for d in pyg_dataset if d.source_id in test_event_ids]
@@ -179,6 +172,7 @@ def main():
     torch.save(val_dataset, "data/val_seismic_graphs.pt")
     torch.save(test_dataset, "data/test_seismic_graphs.pt")
 
+    # Normalize and mask each split, reusing prior target masks when available
     for split, dataset in {"train":train_dataset, "val":val_dataset, "test":test_dataset}.items():
         dataset_path = f"data/{split}_seismic_graphs.pt"
         processed_path = dataset_path.split(".")[0] + "_processed.pt"

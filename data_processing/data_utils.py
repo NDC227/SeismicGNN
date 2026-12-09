@@ -7,8 +7,15 @@ import matplotlib.pyplot as plt
 import networkx as nx
 
 def geodetic_to_ecef(lat, lon, elevation_m=0.0):
-    """
-    Converts Latitude, Longitude, Elevation to 3D ECEF Cartesian coordinates (in km).
+    """Convert geodetic latitude, longitude, and elevation into 3D ECEF coordinates in kilometers.
+
+    Args:
+        lat: Geodetic latitude in degrees.
+        lon: Geodetic longitude in degrees.
+        elevation_m: Elevation above the ellipsoid in meters.
+
+    Returns:
+        NumPy array of shape (3,) containing ECEF (x, y, z) coordinates in kilometers.
     """
     a = 6378137.0  # WGS-84 Earth semi-major axis (meters)
     e_sq = 0.00669437999014  # WGS-84 eccentricity squared
@@ -16,36 +23,56 @@ def geodetic_to_ecef(lat, lon, elevation_m=0.0):
     lat_rad = np.radians(lat)
     lon_rad = np.radians(lon)
     
+    # Prime vertical radius of curvature on the WGS-84 ellipsoid.
     N = a / np.sqrt(1 - e_sq * np.sin(lat_rad)**2)
     
     x = (N + elevation_m) * np.cos(lat_rad) * np.cos(lon_rad)
     y = (N + elevation_m) * np.cos(lat_rad) * np.sin(lon_rad)
     z = (N * (1 - e_sq) + elevation_m) * np.sin(lat_rad)
     
-    return np.array([x, y, z], dtype=np.float32) / 1000.0  # Shape: (3,)
+    return np.array([x, y, z], dtype=np.float32) / 1000.0
 
 def process_stead_trace(hdf5_file, trace_name):
+    """Load, demean, detrend, and bandpass-filter a three-component STEAD waveform trace.
+
+    Args:
+        hdf5_file: Open HDF5 file handle containing STEAD trace datasets.
+        trace_name: Name of the trace under ``data/`` in the HDF5 file.
+
+    Returns:
+        Filtered waveform array of shape (6000, 3) ordered by E, N, and Z channels.
+    """
     dataset = hdf5_file.get(f"data/{trace_name}")
-    raw_data = np.array(dataset, dtype=np.float32) # (6000, 3) -> E, N, Z
+    raw_data = np.array(dataset, dtype=np.float32)
     
     stream = obspy.Stream()
     for ch_idx, comp in enumerate(['E', 'N', 'Z']):
         tr = obspy.Trace(data=raw_data[:, ch_idx])
         tr.stats.starttime = UTCDateTime(dataset.attrs['trace_start_time'])
-        tr.stats.delta = 0.01  # 100 Hz sampling rate
+        tr.stats.delta = 0.01  # 100 Hz
         tr.stats.channel = dataset.attrs['receiver_type'] + comp
         stream.append(tr)
         
-    # Detrend and bandpass filter
     stream.detrend("demean")
     stream.detrend("linear")
     stream.filter("bandpass", freqmin=0.5, freqmax=20.0)
     
-    return np.stack([tr.data for tr in stream], axis=-1)  # (6000, 3)
+    return np.stack([tr.data for tr in stream], axis=-1)
 
 def align_waveforms_to_reference(
     waves, start_offsets_seconds, window_samples=6000, sample_rate_hz=100.0
 ):
+    """Place variable-offset waveforms into a fixed-length aligned array relative to a common reference time.
+
+    Args:
+        waves: Sequence of waveform arrays, each of shape (samples, channels).
+        start_offsets_seconds: Sequence of start time offsets in seconds for each waveform.
+        window_samples: Length of the output time window in samples.
+        sample_rate_hz: Waveform sampling rate in hertz.
+
+    Returns:
+        Float32 NumPy array of aligned waveforms with shape (len(waves), window_samples, channels).
+    """
     if len(waves) != len(start_offsets_seconds):
         raise ValueError("Each waveform must have a corresponding start offset")
     if not waves:
@@ -69,6 +96,7 @@ def align_waveforms_to_reference(
         if not np.isfinite(offset_seconds):
             raise ValueError("Waveform start offsets must be finite")
 
+        # Negative offsets clip the leading portion of the trace that precedes the window start.
         start_sample = int(round(float(offset_seconds) * sample_rate_hz))
         source_start = max(0, -start_sample)
         destination_start = max(0, start_sample)
@@ -84,6 +112,14 @@ def align_waveforms_to_reference(
     return aligned
 
 def align_processed_waves(row):
+    """Align a row's processed waveforms using its origin time offsets.
+
+    Args:
+        row: Record containing ``processed_waves`` and ``time_offsets_from_origin``.
+
+    Returns:
+        List of aligned per-station waveform arrays.
+    """
     processed_waves = row["processed_waves"]
     offsets_seconds = [
         offset.total_seconds() for offset in row["time_offsets_from_origin"]
@@ -95,7 +131,16 @@ def align_processed_waves(row):
 def align_arrival_times(
     row, sample_rate_hz=100.0, window_samples=6000
 ):
-    # Convert inputs to numpy arrays to handle scalars, lists, or Series
+    """Shift P- and S-wave arrival sample indices into the aligned waveform window.
+
+    Args:
+        row: Record containing ``p_arrival_sample``, ``s_arrival_sample``, and ``time_offsets_from_origin``.
+        sample_rate_hz: Waveform sampling rate in hertz.
+        window_samples: Valid sample length of the aligned window.
+
+    Returns:
+        Updated row with ``p_arrival_aligned`` and ``s_arrival_aligned`` columns populated.
+    """
     p_arrival = np.array(row["p_arrival_sample"], dtype=float)
     s_arrival = np.array(row["s_arrival_sample"], dtype=float)
     offsets_seconds = np.array(
@@ -108,6 +153,7 @@ def align_arrival_times(
     p_aligned = p_arrival + sample_shift
     s_aligned = s_arrival + sample_shift
 
+    # Mask out-of-window arrivals as NaN so invalid indices are not treated as valid picks.
     row["p_arrival_aligned"] = np.where(
         np.isfinite(p_aligned) & (p_aligned >= 0) & (p_aligned < window_samples),
         np.round(p_aligned),
@@ -122,16 +168,24 @@ def align_arrival_times(
     return row
 
 def build_event_edges(row, k_neighbors=6, max_radius_km=200.0, v_phase=6.0):
-    # Ensure coords is a 2D NumPy array with shape (N, 3)
+    """Construct sparse directed neighbor edges and spatial displacement attributes for an event.
+
+    Args:
+        row: Record containing ``station_coords_ecef`` of shape (N, 3).
+        k_neighbors: Maximum number of nearest neighbors per station within ``max_radius_km``.
+        max_radius_km: Maximum spatial distance threshold in kilometers for connecting stations.
+        v_phase: Assumed phase propagation velocity in kilometers per second.
+
+    Returns:
+        Tuple of ``(edge_index, edge_attr)`` tensors for the event graph.
+    """
     coords = np.asarray(row["station_coords_ecef"], dtype=np.float32)
     N = len(coords)
     
     edge_src, edge_dst, edge_attrs = [], [], []
     
-    # Compute relative displacement vectors and pairwise distances
-    # diff[i, j] = coords[j] - coords[i] (Vector pointing from station i to station j)
-    diff = coords[None, :, :] - coords[:, None, :]  # Shape: (N, N, 3)
-    dist_matrix = np.linalg.norm(diff, axis=-1)      # Shape: (N, N)
+    diff = coords[None, :, :] - coords[:, None, :]
+    dist_matrix = np.linalg.norm(diff, axis=-1)
     
     for i in range(N):
         # Find neighbor stations within max_radius_km excluding self (distance > 0)
@@ -143,15 +197,12 @@ def build_event_edges(row, k_neighbors=6, max_radius_km=200.0, v_phase=6.0):
             neighbors = neighbors[closest_k_idx]
             
         for j in neighbors:
-            d_ij = dist_matrix[i, j]
-            delta_p = diff[i, j]      # (dx, dy, dz) vector from station i to station j
-            delta_t = d_ij / v_phase  # Theoretical P-wave travel delay in seconds
+            delta_p = diff[i, j]
             
-            edge_src.append(j)  # Source node (neighbor)
-            edge_dst.append(i)  # Target node (receiver)
+            # Edges point from neighbor j into receiver i to match message passing toward station i.
+            edge_src.append(j)
+            edge_dst.append(i)
             
-            # Feature vector: [dx, dy, dz, distance_km, phase_delay_sec]
-            # edge_attr = np.hstack([delta_p, d_ij, delta_t])
             edge_attr = np.hstack([delta_p])
             edge_attrs.append(edge_attr)
             
@@ -159,33 +210,37 @@ def build_event_edges(row, k_neighbors=6, max_radius_km=200.0, v_phase=6.0):
         edge_index = torch.tensor([edge_src, edge_dst], dtype=torch.long)
         edge_attr = torch.tensor(np.array(edge_attrs), dtype=torch.float32)
     else:
-        # Fallback tensor structure for isolated nodes
         edge_index = torch.empty((2, 0), dtype=torch.long)
         edge_attr = torch.empty((0, 5), dtype=torch.float32)
         
     return edge_index, edge_attr
 
 def row_to_pyg_data(row, aux_targets=False):
-    # 1. Waveform signals: shape (N, T, 3)
+    """Convert an event table row into a PyTorch Geometric ``Data`` object.
+
+    Args:
+        row: Event record containing waveforms, coordinates, graph edges, and optional phase/azimuth labels.
+        aux_targets: Whether to attach P arrival, S arrival, and back-azimuth target tensors.
+
+    Returns:
+        PyTorch Geometric ``Data`` instance representing the seismic event.
+    """
     waves = np.array(row["aligned_waves"], dtype=np.float32)
     x = torch.tensor(waves, dtype=torch.float32)
     
-    # 2. Station 3D Cartesian coordinates: shape (N, 3)
     coords = np.asarray(row["station_coords_ecef"], dtype=np.float32)
     if coords.ndim > 2:
         coords = coords.squeeze()
     pos = torch.tensor(coords, dtype=torch.float32)
     
-    # 3. Edge topology (2, num_edges) and Edge attributes (num_edges, 5)
     edge_index = row["edge_index"].long() if isinstance(row["edge_index"], torch.Tensor) else torch.tensor(row["edge_index"], dtype=torch.long)
     edge_attr = row["edge_attr"].float() if isinstance(row["edge_attr"], torch.Tensor) else torch.tensor(row["edge_attr"], dtype=torch.float32)
 
     if aux_targets:
-        p_arrivals = torch.tensor(row["p_arrival_aligned"], dtype=torch.float32) # (N,) 
-        s_arrivals = torch.tensor(row["s_arrival_aligned"], dtype=torch.float32) # (N,) 
-        back_azimuth = torch.tensor(row["back_azimuth_deg"], dtype=torch.float32) # (N,)
+        p_arrivals = torch.tensor(row["p_arrival_aligned"], dtype=torch.float32)
+        s_arrivals = torch.tensor(row["s_arrival_aligned"], dtype=torch.float32)
+        back_azimuth = torch.tensor(row["back_azimuth_deg"], dtype=torch.float32)
     
-    # 4. Construct PyG Data object
     if aux_targets:
         data = Data(
                 x=x,                      # Observed station waveforms (N, T, 3)
@@ -195,7 +250,7 @@ def row_to_pyg_data(row, aux_targets=False):
                 y_p_arrival=p_arrivals, 
                 y_s_arrival=s_arrivals, 
                 y_baz=back_azimuth,
-                source_id=str(row.name)   # Event identifier
+                source_id=str(row.name)
             )
     else:
         data = Data(
@@ -210,17 +265,24 @@ def row_to_pyg_data(row, aux_targets=False):
 def visualize_pyg_spatial_graph(
     data,
     station_names: list = None,
-    dist_feature_idx: int = 3,  # Index 3 corresponds to d_ij in a 5D edge vector
-    dt_feature_idx: int = 4,   # Index 4 corresponds to dt_ij in a 5D edge vector
+    dist_feature_idx: int = 3,
+    dt_feature_idx: int = 4,
     title: str = "STEAD Spatial Sensor Graph"
 ):
-    """Plots a PyG spatial graph with exact physical node coordinates,
+    """Plot a 2D spatial view of a PyG graph with station labels and edge distance or delay callouts.
 
-    node position labels, and physical edge attribute callouts.
+    Args:
+        data: PyTorch Geometric ``Data`` object containing ``pos`` and ``edge_index``.
+        station_names: Optional list of station labels indexed by node.
+        dist_feature_idx: Column index in ``edge_attr`` for edge distance in kilometers.
+        dt_feature_idx: Column index in ``edge_attr`` for travel-time delay in seconds.
+        title: Title displayed above the plot.
+
+    Returns:
+        None.
     """
-    # 1. Extract PyG tensors
     edge_index = data.edge_index.cpu().numpy()
-    pos = data.pos.cpu().numpy()  # Shape: (N, 2) or (N, 3)
+    pos = data.pos.cpu().numpy()
     edge_attr = (
         data.edge_attr.cpu().numpy()
         if hasattr(data, 'edge_attr') and data.edge_attr is not None
@@ -230,15 +292,12 @@ def visualize_pyg_spatial_graph(
     num_nodes = pos.shape[0]
     names = station_names if station_names else [f"STA_{i}" for i in range(num_nodes)]
 
-    # 2. Build NetworkX DiGraph & Assign Positions
     G = nx.DiGraph()
     pos_dict = {}
     for i in range(num_nodes):
         G.add_node(i)
-        # Use X=Longitude/ECEF-X and Y=Latitude/ECEF-Y for 2D plane
         pos_dict[i] = (pos[i, 0], pos[i, 1])
 
-    # 3. Add Edges and Format Labels
     edge_labels = {}
     for k in range(edge_index.shape[1]):
         u, v = edge_index[0, k], edge_index[1, k]
@@ -253,10 +312,8 @@ def visualize_pyg_spatial_graph(
                 label_str = f"{d_km:.1f}km"
             edge_labels[(u, v)] = label_str
 
-    # 4. Create Matplotlib Canvas
     fig, ax = plt.subplots(figsize=(10, 8))
 
-    # Draw Nodes
     nx.draw_networkx_nodes(
         G,
         pos_dict,
@@ -267,7 +324,6 @@ def visualize_pyg_spatial_graph(
         linewidths=1.5
     )
 
-    # Draw Directed Curved Edges (Arc radius prevents bi-directional overlap)
     nx.draw_networkx_edges(
         G,
         pos_dict,
@@ -279,7 +335,6 @@ def visualize_pyg_spatial_graph(
         connectionstyle="arc3,rad=0.1"
     )
 
-    # Draw Custom Node Labels (Station ID + Spatial Coordinates)
     node_text_labels = {
         i: f"{names[i]}\n({pos[i, 0]:.2f}, {pos[i, 1]:.2f})"
         for i in range(num_nodes)
@@ -294,7 +349,6 @@ def visualize_pyg_spatial_graph(
         font_color='black'
     )
 
-    # Draw Edge Attribute Labels
     if edge_labels:
         nx.draw_networkx_edge_labels(
             G,
@@ -315,15 +369,19 @@ def visualize_pyg_spatial_graph(
 def plot_event_diagnostic_dashboard(
     data, station_names=None, sample_rate_hz=100.0
 ):
-    """Side-by-side diagnostic dashboard:
+    """Render a two-panel diagnostic figure showing station graph layout and stacked Z-component traces.
 
-    - Left: Spatial Graph Geometry and Station Coordinates.
-    - Right: Synchronized Waveforms with P/S Onset Markers.
+    Args:
+        data: PyTorch Geometric ``Data`` object with coordinates, edges, waveforms, and optional targets.
+        station_names: Optional list of station names for node and waveform annotations.
+        sample_rate_hz: Waveform sampling rate in hertz.
+
+    Returns:
+        None.
     """
     fig = plt.figure(figsize=(13, 6))
     ax_graph = fig.add_subplot(1, 2, 1)
 
-    # 1. Safely extract core graph tensors
     edge_index = (
         data.edge_index.cpu().numpy()
         if hasattr(data, "edge_index") and data.edge_index is not None
@@ -347,7 +405,6 @@ def plot_event_diagnostic_dashboard(
         else [f"Stn {i}" for i in range(N)]
     )
 
-    # 2. Extract Optional Auxiliary Targets dynamically for right panel
     p_arrivals = None
     if hasattr(data, "y_p_arrival") and getattr(data, "y_p_arrival") is not None:
         val = getattr(data, "y_p_arrival")
@@ -366,7 +423,7 @@ def plot_event_diagnostic_dashboard(
             else np.array(val)
         )
 
-    # 3. Panel 1: Graph Topology & Station ID + Location Labels
+    # Left graph: seismic network as graph
     G = nx.DiGraph()
     pos_dict = {i: (pos[i, 0], pos[i, 1]) for i in range(N)}
     for i in range(N):
@@ -405,6 +462,7 @@ def plot_event_diagnostic_dashboard(
         for i in range(N)
     }
 
+    # Offset labels slightly upward so text does not collide with circular node markers.
     label_pos_dict = {
         i: (pos[i, 0], pos[i, 1] + 0.06 * (pos[:, 1].max() - pos[:, 1].min() + 1e-6))
         for i in range(N)
@@ -434,7 +492,7 @@ def plot_event_diagnostic_dashboard(
     ax_graph.set_ylabel("Normalized Latitude (km)", fontsize=12)
     ax_graph.grid(True, linestyle=":", alpha=0.6)
 
-    # 4. Panel 2: Stacked Seismic Traces with Arrival Onset Markers
+    # Right graph: time-aligned seismic waves for all nodes
     if x_waves is not None:
         ax_waves = fig.add_subplot(1, 2, 2)
         T = x_waves.shape[1]
@@ -542,6 +600,7 @@ def plot_event_diagnostic_dashboard(
 
             if p_arrivals is not None and i < len(p_arrivals):
                 val_p = float(p_arrivals[i])
+                # Support normalized [0, 1], raw sample indices (> 100), and pre-converted seconds.
                 p_t = (
                     val_p * (3000.0 / sample_rate_hz)
                     if val_p <= 1.0
@@ -610,19 +669,19 @@ def normalize_event_graph(
     max_delay_sec: float = 33.0,
     eps: float = 1e-8,
 ) -> Data:
-    """Normalizes all graph components in a PyG Data object at the event level.
+    """Normalize event waveforms, station coordinates, edge attributes, and optional targets on a PyG graph.
 
-    Normalizations Applied:
-    1. Seismic Waveforms (data.x): Z-score scaled using event-level statistics computed ONLY over active context nodes (excluding masked target nodes). Saves `data.mean_event` and `data.std_event` for test-time denormalization.
-    2. Station Coordinates (data.pos): Centroid Z-score scaled relative to event context stations. Saves `data.pos_mean` and `data.pos_std`.
-    3. Edge Attributes (data.edge_attr): 5D vectors [dx, dy, dz, d_ij, dt_ij] scaled by max_radius_km and max_delay_sec into clean unit ranges.
-    4. Auxiliary P/S Arrival Times (Optional): Scaled relative to waveform window length T into [0.0, 1.0].
-    5. Auxiliary Back-Azimuth (Optional): Converted from degrees into continuous 2D [sin(rad), cos(rad)] vectors.
+    Args:
+        data: PyTorch Geometric ``Data`` object representing an event graph.
+        max_radius_km: Scaling factor in kilometers for spatial edge attributes.
+        max_delay_sec: Scaling factor in seconds for phase delay edge attributes.
+        eps: Small numerical floor to prevent division by zero or near-zero scale.
+
+    Returns:
+        Cloned PyTorch Geometric ``Data`` object with normalized fields and saved scaling statistics.
     """
-    # Clone data object to prevent mutating the input in-place
     data = data.clone()
 
-    # Identify active observed context nodes vs. masked target nodes
     if hasattr(data, "mask_channel") and data.mask_channel is not None:
         obs_mask = data.mask_channel.squeeze(-1) == 1.0
     elif hasattr(data, "target_mask") and data.target_mask is not None:
@@ -632,29 +691,23 @@ def normalize_event_graph(
             data.x.size(0), dtype=torch.bool, device=data.x.device
         )
 
-    # -------------------------------------------------------------------------
-    # 1. Seismic Waveforms (x) - Event-Level Normalization
-    # -------------------------------------------------------------------------
+    # Normalize waveforms by mean and standard deviation
     if hasattr(data, "x") and data.x is not None:
+        # Compute stats only from unmasked context nodes to avoid leaking masked target scale.
         obs_waveforms = data.x[obs_mask] if obs_mask.any() else data.x
-        # Calculate event-level scalar mean and std from context stations
         mean_event = obs_waveforms.mean()
         std_event = obs_waveforms.std()
 
-        # Save statistics directly to the PyG Data object for denormalization
         data.mean_event = mean_event
         data.std_event = std_event
 
-        # Apply event-level Z-score scaling across ALL nodes (context + target)
         data.x = (data.x - mean_event) / (std_event + eps)
 
-    # -------------------------------------------------------------------------
-    # 2. Station 3D ECEF Coordinates (pos) - Centroid Normalization
-    # -------------------------------------------------------------------------
+    # Normalize position by mean and standard deviation
     if hasattr(data, "pos") and data.pos is not None:
         obs_pos = data.pos[obs_mask] if obs_mask.any() else data.pos
-        pos_mean = obs_pos.mean(dim=0, keepdim=True)  # Shape: (1, 3)
-        pos_std = obs_pos.std(dim=0, keepdim=True)  # Shape: (1, 3)
+        pos_mean = obs_pos.mean(dim=0, keepdim=True)
+        pos_std = obs_pos.std(dim=0, keepdim=True)
         pos_std = torch.where(
             pos_std < eps, torch.ones_like(pos_std), pos_std
         )
@@ -663,52 +716,40 @@ def normalize_event_graph(
         data.pos_std = pos_std
         data.pos = (data.pos - pos_mean) / (pos_std + eps)
 
-    # -------------------------------------------------------------------------
-    # 3. Edge Attributes (edge_attr) - Physical Max Bounds Scaling
-    # -------------------------------------------------------------------------
-    # Expects 5D edge vector: [dx, dy, dz, d_ij, dt_ij]
+    # Scale edge attributes to [0,1]
     if (
         hasattr(data, "edge_attr")
         and data.edge_attr is not None
         and data.edge_attr.size(1) >= 5
     ):
         edge_attr_norm = data.edge_attr.clone()
-        # Scale 3D relative displacements (dx, dy, dz) and distance d_ij by max radius
         edge_attr_norm[:, 0:4] = edge_attr_norm[:, 0:4] / max_radius_km
-        # Scale theoretical travel delay dt_ij by max expected delay
         edge_attr_norm[:, 4] = edge_attr_norm[:, 4] / max_delay_sec
         data.edge_attr = edge_attr_norm
 
-    # -------------------------------------------------------------------------
-    # 4. Optional Auxiliary Targets: P and S Phase Arrival Times
-    # -------------------------------------------------------------------------
     T = (
         float(data.x.size(1))
         if hasattr(data, "x") and data.x is not None
         else 3000.0
     )
 
-    # Search for P-wave arrival field
+    # Scale P/S-wave arrival to [0,1]
     p_attr = "y_p_arrival" if hasattr(data, "y_p_arrival") else None
     if p_attr is not None:
         p_val = getattr(data, p_attr).float()
-        # Scale sample indices relative to fixed window length T -> [0.0, 1.0]
         setattr(data, "y_p_arrival_norm", p_val / T)
 
-    # Search for S-wave arrival field
     s_attr = "y_s_arrival" if hasattr(data, "y_s_arrival") else None
     if s_attr is not None:
         s_val = getattr(data, s_attr).float()
         setattr(data, "y_s_arrival_norm", s_val / T)
 
-    # -------------------------------------------------------------------------
-    # 5. Optional Auxiliary Targets: Back-Azimuth (Circular 2D Vector)
-    # -------------------------------------------------------------------------
+    # Normalize back azimuth by sin and cos components in [-1, 1]
     baz_attr = "y_baz" if hasattr(data, "y_baz") else None
     if baz_attr is not None:
         baz_deg = getattr(data, baz_attr).float()
         baz_rad = torch.deg2rad(baz_deg)
-        # Convert 0-360 degree angle into continuous 2D [sin(rad), cos(rad)] vector in [-1.0, 1.0]^2
+        # Encode circular azimuth in 2D to avoid the 0/360 degree discontinuity.
         baz_vector = torch.stack(
             [torch.sin(baz_rad), torch.cos(baz_rad)], dim=-1
         )
@@ -717,21 +758,17 @@ def normalize_event_graph(
     return data
 
 def apply_node_masking(data, mask_ratio=None, num_mask=None, target_mask=None):
-    """Randomly selects target nodes to mask in a PyG Data object.
+    """Mask target station waveforms in a PyG graph and store ground-truth targets and mask metadata.
 
     Args:
-        data: PyG Data object with data.x of shape (N, T, C)
-        mask_ratio: Fraction of nodes to mask as targets (e.g., 0.25)
-        num_mask: Fixed number of nodes to mask
-        target_mask: Optional boolean mask that selects the nodes to mask
+        data: PyTorch Geometric ``Data`` object with ``x`` of shape (N, T, C).
+        mask_ratio: Fraction of stations to mask when ``target_mask`` is not provided.
+        num_mask: Number of stations to mask when ``target_mask`` and ``mask_ratio`` are not used.
+        target_mask: Optional boolean mask of shape (N,) specifying target stations.
 
     Returns:
-        data: Updated PyG Data object with:
-          - data.x: Waveform tensor with masked node(s) zeroed out (N, T, C)
-          - data.y: Ground-truth wave reading(s) for the masked node(s)
-            Shape: (T, C) if 1 node, or (num_masked, T, C) if multiple
-          - data.target_mask: Boolean tensor (N,) where True indicates a masked station
-          - data.mask_channel: Binary indicator feature channel (N, 1) [1.0 = context, 0.0 = target]
+        Updated PyTorch Geometric ``Data`` object with masked ``data.x``, ground-truth ``data.y``,
+        ``data.target_mask``, and ``data.mask_channel``.
     """
     num_nodes = data.x.size(0)
     if target_mask is None:
@@ -765,22 +802,16 @@ def apply_node_masking(data, mask_ratio=None, num_mask=None, target_mask=None):
                 f"target_mask selects {num_masked} nodes, expected {min(num_mask, num_nodes)}"
             )
 
-    # 2. Extract ground-truth target waveforms BEFORE zeroing out
-    targets = data.x[target_mask]  # Shape: (num_masked, T, C)
+    targets = data.x[target_mask]
     if num_masked == 1:
-        data.y = targets.squeeze(0)  # Shape: (T, C)
+        data.y = targets.squeeze(0)
     else:
-        data.y = targets  # Shape: (num_masked, T, C)
+        data.y = targets
 
-    # Note: If you explicitly prefer a Python list of tensors:
-    # data.y = [t for t in targets]
-
-    # 3. Clone data.x and zero out waveform signals at target nodes
     data.x = data.x.clone()
     data.x[target_mask] = 0.0
 
-    # 4. Attach indicator metadata to the PyG Data object
     data.target_mask = target_mask
-    data.mask_channel = (~target_mask).float().unsqueeze(-1)  # Shape: (N, 1)
+    data.mask_channel = (~target_mask).float().unsqueeze(-1)
 
     return data
