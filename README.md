@@ -23,7 +23,7 @@ Go to the root of the project. Install the project as a package and its Python d
 pip install -e .
 ```
 
-# Data Processing
+## Data Processing
 
 First, download the raw data from STEAD's GitHub page (https://github.com/smousavi05/STEAD, under "You can get the waveforms from here") and place the files in the ./raw_data folder, e.g.:
 
@@ -48,7 +48,7 @@ Once complete, you should see three sets of data splits under the ./data folder:
 - [train/val/test]_seismic_graphs_processed.pt: the above graphs normalized and with one node masked
 - [train/val/test]_seismic_graphs_velocity_processed.pt: the above graphs calibrated by the sensor's physical attributes. These are the splits used for training.
 
-# Training
+## Training
 
 To train the models, use the src/train.py script, with customizable models. You can train the baseline convolutional model (--model_type baseline), the STAR encoder + baseline decoder (--model_type star_only), and the STAR + GNO model (--model_type star_gno), all with or without auxiliary heads (with the --use_aux flag). 
 You can set the number of epochs (--epochs), the dimensionality of the embeddings (--hidden_dim), batch size (--batch_size), learning rate (--lr), and Adam weight decay (--weight_decay). 
@@ -80,7 +80,7 @@ The full experimental model (STAR + GNO + Auxiliary Heads):
 python src/train.py --train_data_path data/train_seismic_graphs_velocity_processed.pt --val_data_path data/val_seismic_graphs_velocity_processed.pt --model_type star_gno --checkpoint_path trained_models/star_gno_aux_model.pth --use_aux --epochs 200 --batch_size 8 --lr 1e-4 --weight_decay 1e-5
 ```
 
-# Evaluation
+## Evaluation
 
 To visualize a single waveform using a trained model, use src/visualize_reconstruction.py. In addition to inputting the model path, be sure to specify the model type (baseline, star_only, star_gno) and whether or not auxiliary heads were used (--use_aux). You can also specify which of the test graphs to visualize (--sample_idx). Below is an example visualization:
 
