@@ -98,13 +98,12 @@ python src/visualize_reconstruction.py --model_type star_gno --model_path traine
 python src/visualize_reconstruction.py --model_type star_gno --model_path trained_models/star_gno_aux_model.pth --sample_idx 0 --use_aux
 ```
 
-To obtain eval metrics for each model, use src/eval.py. The inputs are the same as for visualize_reconstruction.py. When complete, the four eval metrics (average time loss, average frequency loss, average envelope loss, and average envelope correlation) will be printed out to console. Below is an example of what this looks like:
+To obtain eval metrics for each model, use src/eval.py. The inputs are the same as for visualize_reconstruction.py. When complete, the three eval metrics (average time loss, average frequency loss, and average envelope loss) will be printed out to console. Below is an example of what this looks like:
 
 ```
 Average time loss: 0.1991 ± 0.1279
 Average spectral loss: 1.5912 ± 0.6919
 Average envelope loss: 0.2782 ± 0.1555
-Average envelope loss: 0.3907 ± 0.3263
 ```
 
 For a set of commands to use with the models trained above:

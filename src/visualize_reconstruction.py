@@ -2,7 +2,7 @@ import argparse
 import torch
 import matplotlib.pyplot as plt
 
-from src.utils import normalize_data, build_model
+from utils import normalize_data, build_model
 
 
 def visualize_reconstruction(args):

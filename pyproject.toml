@@ -15,6 +15,7 @@ dependencies = [
     "pandas",
     "torch",
     "torch-geometric",
+    "torch-scatter",
     "tqdm",
 ]
 
