@@ -4,9 +4,8 @@ from neuralop.layers.gno_block import GNOBlock
 
 
 class GNO_Decoder(nn.Module):
-    """Decode node latents into waveforms using neuraloperator's GNOBlock,
-    preserving the flat PyG-style forward signature.
-    """
+    """Decode target node embeddings into waveforms by integrating 
+    observed station features via GNOBlock."""
 
     def __init__(
         self,
@@ -18,11 +17,24 @@ class GNO_Decoder(nn.Module):
         transform_type="linear",
         use_open3d=False,
     ):
+        """Initialize the GNO block and waveform output projection MLP.
+
+        Args:
+            in_channels: Number of output waveform channels.
+            time_steps: Number of time steps in each decoded waveform.
+            hidden_dim: Feature dimension of input node embeddings and GNO layers.
+            pos_dim: Dimensionality of spatial node coordinates.
+            radius: Neighbor search radius passed to GNOBlock.
+            transform_type: Kernel transformation type used by GNOBlock.
+            use_open3d: Whether to enable Open3D neighbor search in GNOBlock.
+
+        Returns:
+            None.
+        """
         super().__init__()
         self.time_steps = time_steps
         self.in_channels = in_channels
 
-        # neuralop GNOBlock performs radius-based neighbor search + kernel integration
         self.gno = GNOBlock(
             in_channels=hidden_dim,
             out_channels=hidden_dim,
@@ -32,7 +44,8 @@ class GNO_Decoder(nn.Module):
             use_open3d_neighbor_search=use_open3d,
         )
 
-        # Combine local target latent with integrated neighborhood features
+        # Concatenate target embeddings and GNO integral (2 * hidden_dim) 
+        # before projecting to time_steps * in_channels.
         self.output_projection = nn.Sequential(
             nn.Linear(hidden_dim * 2, hidden_dim * 2),
             nn.GELU(),
@@ -40,9 +53,11 @@ class GNO_Decoder(nn.Module):
         )
 
     def forward(self, h, mask_channel, pos=None, batch=None):
-        """
+        """Predict waveforms at masked target nodes by 
+        integrating features from observed nodes per graph.
+
         Args:
-            h: Node latent features with shape (N, hidden_dim).
+            h: Node latent embeddings with shape (N, hidden_dim).
             mask_channel: (N, 1), with 1 for observed stations and 0 for targets.
             pos: Node coordinates with shape (N, pos_dim).
             batch: Optional graph index for each node, used by PyG batches.
@@ -72,6 +87,7 @@ class GNO_Decoder(nn.Module):
         graph_outputs = []
         graph_target_indices = []
 
+        # Process each graph separately so spatial integration stays within the same event/graph.
         for graph_id in torch.unique(batch[target_indices], sorted=True):
             graph_targets = target_indices[batch[target_indices] == graph_id]
             graph_sources = source_indices[batch[source_indices] == graph_id]
@@ -80,15 +96,16 @@ class GNO_Decoder(nn.Module):
                     f"Graph {graph_id.item()} has target nodes but no observed stations."
                 )
 
-            # GNOBlock expects unbatched point clouds (num_points, coord_dim)
-            # and features shaped (num_sources, in_channels)
-            y_coords = pos[graph_sources]      # (num_sources, pos_dim)
-            x_coords = pos[graph_targets]      # (num_targets, pos_dim)
-            f_y = h[graph_sources]             # (num_sources, hidden_dim)
+            y_coords = pos[graph_sources]
+            x_coords = pos[graph_targets]
+            f_y = h[graph_sources]
 
-            # Returns (num_targets, hidden_dim)
+            # Integrate observed source embeddings over neighbors 
+            # within radius of each target coordinate.
             integral = self.gno(y=y_coords, x=x_coords, f_y=f_y)
 
+            # Fuse each target's own embeddings with its integrated 
+            # neighborhood representation before decoding.
             query_features = h[graph_targets]
             decoded = self.output_projection(
                 torch.cat((query_features, integral), dim=-1)
@@ -96,6 +113,7 @@ class GNO_Decoder(nn.Module):
             graph_outputs.append(decoded)
             graph_target_indices.append(graph_targets)
 
+        # Restore original target node ordering across concatenated per-graph predictions.
         target_order = torch.argsort(torch.cat(graph_target_indices))
         out = torch.cat(graph_outputs)[target_order]
         out = out.reshape(-1, self.time_steps, self.in_channels)

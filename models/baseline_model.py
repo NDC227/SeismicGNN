@@ -5,18 +5,32 @@ from torch_geometric.nn import GCNConv
 
 
 class BaselineEncoder(nn.Module):
-    """
-    Baseline Temporal-Spatial GNN Encoder:
-    Processes temporal waveforms and spatial coordinates across all nodes.
-    """
+    """Encode node waveforms, mask indicators, and spatial coordinates into 
+    latent node embeddings via temporal convolutions and GCN layers."""
+
     def __init__(self, in_channels=3, time_steps=500, hidden_dim=64, pos_dim=3):
+        """Initialize the temporal encoder, coordinate encoder, and spatial GCN layers.
+
+        Args:
+            in_channels: Number of input waveform channels per time step.
+            time_steps: Expected waveform length along the time axis.
+            hidden_dim: Hidden feature dimensionality for temporal, coordinate, and graph layers.
+            pos_dim: Dimensionality of spatial station coordinates.
+
+        Returns:
+            None.
+        """
         super(BaselineEncoder, self).__init__()
         self.time_steps = time_steps
         self.in_channels = in_channels
         self.hidden_dim = hidden_dim
         
         self.temporal_encoder = nn.Sequential(
-            nn.Conv1d(in_channels=in_channels + 1, out_channels=32, kernel_size=7, stride=2, padding=3),
+            nn.Conv1d(in_channels=in_channels + 1, 
+                      out_channels=32, 
+                      kernel_size=7, 
+                      stride=2, 
+                      padding=3),
             nn.ReLU(),
             nn.Conv1d(32, hidden_dim, kernel_size=5, stride=2, padding=2),
             nn.ReLU(),
@@ -40,21 +54,22 @@ class BaselineEncoder(nn.Module):
             pos: Node coordinates shaped (nodes, coordinate dimensions).
             edge_index: PyG connectivity tensor shaped (2, edges).
             mask_channel: Node mask shaped (nodes, 1); 1 observed, 0 target.
+
+        Returns:
+            Node embeddings shaped (nodes, hidden_dim).
         """
         N, T, _ = x.shape
         
-        # Append mask indicator -> Shape: (N, T, C+1)
         mask_expanded = mask_channel.unsqueeze(1).expand(-1, T, -1)
         x_in = torch.cat([x, mask_expanded], dim=-1)
         
-        # Temporal Conv expects (N, Channels, T)
+        # Conv1d expects channel-first input (N, C + 1, T) rather than (N, T, C + 1).
         x_in = x_in.transpose(1, 2)
         h_temp = self.temporal_encoder(x_in).view(N, -1) 
         
         h_pos = self.pos_encoder(pos)                     
         h = torch.cat([h_temp, h_pos], dim=-1)            
         
-        # Spatial message passing across all nodes
         h = F.relu(self.spatial_gcn1(h, edge_index))
         h = F.relu(self.spatial_gcn2(h, edge_index))      
         
@@ -62,18 +77,26 @@ class BaselineEncoder(nn.Module):
 
 
 class BaselineDecoder(nn.Module):
-    """
-    Isolates the target node(s) using mask_channel and progressively upsamples
-    latent features (N, hidden_dim) into waveforms of shape (T, C).
-    """
+    """Upsample latent representations of masked target nodes into 
+    reconstructed waveforms via transposed 1D convolutions and residual refinement."""
 
     def __init__(self, in_channels=3, time_steps=6000, hidden_dim=256):
+        """Initialize the projection layer, temporal upsampling blocks, 
+        and local refinement network.
+
+        Args:
+            in_channels: Number of waveform channels to reconstruct.
+            time_steps: Target output waveform length along the time axis.
+            hidden_dim: Input latent feature dimensionality per node.
+
+        Returns:
+            None.
+        """
         super(BaselineDecoder, self).__init__()
         self.time_steps = time_steps
         self.in_channels = in_channels
         self.hidden_dim = hidden_dim
 
-        # 150 * (2 * 5 * 2 * 2) = 150 * 40 = 6000 time steps
         self.init_channels = 128
         self.init_steps = 150
 
@@ -82,8 +105,8 @@ class BaselineDecoder(nn.Module):
             nn.GELU(),
         )
 
-        # Progressive upsampling along the temporal axis:
-        # 150 -> 300 (stride=2) -> 1500 (stride=5) -> 3000 (stride=2) -> 6000 (stride=2)
+        # Strides 2, 5, 2, 2 expand 150 initial steps to 6000 
+        # samples before channel projection.
         self.upsample = nn.Sequential(
             nn.ConvTranspose1d(128, 128, kernel_size=4, stride=2, padding=1),
             nn.GELU(),
@@ -103,10 +126,10 @@ class BaselineDecoder(nn.Module):
         )
 
     def forward(self, h, mask_channel, pos=None, batch=None):
-        """Decode waveforms for masked nodes from their latent representations.
+        """Decode waveforms for masked nodes from their embeddings.
 
         Args:
-            h: Encoded node representations shaped (nodes, hidden_dim).
+            h: Node embeddings shaped (nodes, hidden_dim).
             mask_channel: Node mask shaped (nodes, 1); 1 observed, 0 target.
             pos: Unused by this decoder; accepted for the common decoder API.
             batch: Unused by this decoder; accepted for the common decoder API.
@@ -117,30 +140,30 @@ class BaselineDecoder(nn.Module):
         """
         T = self.time_steps
 
-        # Match the original BaselineDecoder mask convention
+        # Fall back to non-1.0 entries when targets are not encoded as exact 0.0.
         target_indices = torch.where(mask_channel.squeeze(-1) == 0.0)[0]
         if len(target_indices) == 0:
             target_indices = torch.where(mask_channel.squeeze(-1) != 1.0)[0]
         if len(target_indices) == 0:
             raise ValueError("No target nodes found in mask_channel.")
 
-        h_target = h[target_indices]  # (num_targets, hidden_dim)
+        h_target = h[target_indices]
         num_targets = h_target.size(0)
 
-        x = self.fc(h_target)  # (num_targets, init_channels * init_steps)
+        x = self.fc(h_target)
         x = x.view(num_targets, self.init_channels, self.init_steps)
-        x = self.upsample(x)  # (num_targets, C, T_out)
+        x = self.upsample(x)
 
+        # Transposed convolution kernel/stride geometry can overshoot or undershoot T slightly.
         if x.size(-1) > T:
             x = x[..., :T]
         elif x.size(-1) < T:
             x = nn.functional.pad(x, (0, T - x.size(-1)))
 
-        # Residual local refinement
         x = x + 0.5 * self.refine(x)
 
-        out = x.transpose(1, 2)  # (num_targets, T, C)
+        out = x.transpose(1, 2)
         if out.size(0) == 1:
-            out = out.squeeze(0)  # (T, C)
+            out = out.squeeze(0)
 
         return out
