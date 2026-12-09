@@ -1,4 +1,5 @@
 import torch
+import torch.nn.functional as F
 import matplotlib.pyplot as plt
 from pathlib import Path
 from models.baseline_model import (
@@ -130,6 +131,36 @@ def build_model(args, time_steps, in_channels, hidden_dim, pos_dim, device):
     print("total num params", sum(p.numel() for p in model.parameters()))
 
     return model, save_path, is_aux_model
+
+def calc_env_correlation(pred, target, corr_window=101):
+    pred_corr_env = F.avg_pool1d(
+        torch.abs(pred).unsqueeze(1),
+        kernel_size=corr_window,
+        stride=1,
+        padding=corr_window // 2,
+    ).squeeze(1)
+    true_corr_env = F.avg_pool1d(
+        torch.abs(target).unsqueeze(1),
+        kernel_size=corr_window,
+        stride=1,
+        padding=corr_window // 2,
+    ).squeeze(1)
+    pred_centered = pred_corr_env - pred_corr_env.mean(dim=-1, keepdim=True)
+    true_centered = true_corr_env - true_corr_env.mean(dim=-1, keepdim=True)
+    pred_var = pred_centered.square().sum(dim=-1)
+    true_var = true_centered.square().sum(dim=-1)
+    covariance = (pred_centered * true_centered).sum(dim=-1)
+    denominator = torch.sqrt(pred_var * true_var).clamp_min(1e-8)
+    correlation = (covariance / denominator).clamp(-1.0, 1.0)
+
+    # Correlation is undefined for two constant envelopes; they provide no
+    # correlation signal and should not add a penalty.
+    valid_traces = (pred_var > 1e-8) | (true_var > 1e-8)
+    if valid_traces.any():
+        envelope_correlation = (correlation[valid_traces]).mean()
+    else:
+        envelope_correlation = 0.0
+    return envelope_correlation
 
 def plot_loss_curves(history, output_path):
     """Plots training loss and the three validation loss components side by side."""

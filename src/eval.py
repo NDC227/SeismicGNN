@@ -1,7 +1,8 @@
 import argparse
 import torch
+import torch.nn.functional as F
 
-from src.utils import build_model
+from src.utils import build_model, calc_env_correlation
 from loss_functions.reconstruction_loss import ReconstructionLoss
 
 def parse_args():
@@ -47,6 +48,7 @@ def evaluate():
 
     # Accumulators for overall test statistics
     all_time_loss, all_spectral_loss, all_env_loss = [], [], []
+    all_env_correlation = []
 
     with torch.no_grad():
         for idx, data in enumerate(test_data_list):
@@ -86,9 +88,16 @@ def evaluate():
             all_spectral_loss.append(spectral_loss.item())
             all_env_loss.append(env_loss.item())
 
+            pred_flat = pred_targets.transpose(1, 2).reshape(-1, pred_targets.size(1))
+            true_flat = true_targets.transpose(1, 2).reshape(-1, true_targets.size(1))
+
+            envelope_correlation = calc_env_correlation(pred_flat, true_flat)
+            all_env_correlation.append(envelope_correlation)
+
     print("Average time loss:", f"{torch.tensor(all_time_loss).mean():.4f} ± {torch.tensor(all_time_loss).std():.4f}")
     print("Average spectral loss:", f"{torch.tensor(all_spectral_loss).mean():.4f} ± {torch.tensor(all_spectral_loss).std():.4f}")
     print("Average envelope loss:", f"{torch.tensor(all_env_loss).mean():.4f} ± {torch.tensor(all_env_loss).std():.4f}")
+    print("Average envelope loss:", f"{torch.tensor(all_env_correlation).mean():.4f} ± {torch.tensor(all_env_correlation).std():.4f}")
 
 if __name__ == '__main__':
     evaluate()
